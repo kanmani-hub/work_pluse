@@ -13,6 +13,7 @@ vi.mock('../../lib/supabase', () => {
       get: (_o, k) => {
         if (k === 'then') return (res: any, rej: any) => Promise.resolve()
           .then(() => {
+            if (db.errors?.[t]) return { data: null, error: db.errors[t] };
             if (db.failTables.includes(t)) return { data: null, error: { message: `${t} unavailable` } };
             const rows = db.rows[t] || [];
             return { data: single ? (rows[0] ?? null) : rows, error: null };
@@ -27,7 +28,7 @@ vi.mock('../../lib/supabase', () => {
 });
 const db = (supabase as any).__db;
 
-beforeEach(() => { db.rows = { employees: [{ joining_date: '2024-01-01' }] }; db.failTables = []; db.calls = {}; });
+beforeEach(() => { db.rows = { employees: [{ joining_date: '2024-01-01' }] }; db.failTables = []; db.errors = {}; db.calls = {}; });
 
 const MON_SAT = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const APP = { workingDays: MON_SAT, breakDurationMins: 75, publicHolidays: [] as any[] };
@@ -285,5 +286,53 @@ describe('Payroll break excess uses the same allowance as Break Management (shif
     await payrollDataService._fetchPayrollDays('e1', '2026-10-01', '2026-10-09', APP, '2026-10-09');
     const sel = (db.calls.attendance || []).find((c: any[]) => c[0] === 'select');
     expect(String(sel?.[1])).toContain('shift_template:shift_template_id(break_duration_minutes');
+  });
+});
+
+// 2026-11-02: incident-level evidence that the system prevented a clock-out (no ₹ deduction offered)
+describe('missing clock-out evidence in payroll (system-caused days)', () => {
+  const OPEN = { id: 'a1', attendance_date: '2026-10-08', status: 'ON_BREAK', clock_in_at: '2026-10-08T04:30:00Z', clock_out_at: null };
+  const fetchDays = () => payrollDataService._fetchPayrollDays('e1', '2026-10-06', '2026-10-10', APP, '2026-11-02', {}, { missingClockOutReview: true });
+  const MISSING_TABLE = { code: 'PGRST205', message: "Could not find the table 'public.attendance_system_incidents' in the schema cache" };
+
+  it('live today (automatic-break functions and incident table missing): a day that ended in an open automatic break is not chargeable', async () => {
+    db.rows.attendance = [OPEN];
+    db.rows.attendance_breaks = [{ attendance_id: 'a1', break_type: 'AUTO_GPS', started_at: '2026-10-08T12:12:00Z', ended_at: null }]; // no ended_reason column
+    db.errors.attendance_system_incidents = MISSING_TABLE;
+    const r = await fetchDays();
+    expect(r.error).toBeNull();
+    expect(r.attendance.systemCausedMissingClockOuts).toEqual([{ date: '2026-10-08', cause: 'CLOCK_OUT_BLOCKED_DURING_AUTOMATIC_BREAK' }]);
+    expect(r.attendance.reviewItems).toEqual([]);
+  });
+
+  it('after the database update: the recorded incident window decides; outside it the same day is a normal flag', async () => {
+    db.rows.attendance = [OPEN];
+    db.rows.attendance_breaks = [{ attendance_id: 'a1', break_type: 'AUTO_GPS', ended_at: '2026-10-08T14:00:00Z', ended_reason: 'SHIFT_END' }];
+    db.rows.attendance_system_incidents = [{ kind: 'CLOCK_OUT_UNAVAILABLE_DURING_AUTOMATIC_BREAK', starts_on: '2026-10-06', ends_on: '2026-11-02' }];
+    expect((await fetchDays()).attendance.systemCausedMissingClockOuts).toHaveLength(1);
+    db.rows.attendance_system_incidents = [{ kind: 'CLOCK_OUT_UNAVAILABLE_DURING_AUTOMATIC_BREAK', starts_on: '2026-10-20', ends_on: null }];
+    const r = await fetchDays();
+    expect(r.attendance.systemCausedMissingClockOuts).toEqual([]);
+    expect(r.attendance.reviewItems?.map(i => i.type)).toEqual(['MISSING_CLOCK_OUT']);
+  });
+
+  it('a recorded clock-out attempt in the session is evidence too', async () => {
+    db.rows.attendance = [{ ...OPEN, status: 'WORKING' }];
+    db.rows.attendance_system_incidents = [];
+    db.rows.location_verification_events = [{ verified_at: '2026-10-08T14:10:00Z' }];
+    expect((await fetchDays()).attendance.systemCausedMissingClockOuts).toEqual([{ date: '2026-10-08', cause: 'CLOCK_OUT_ATTEMPT_NOT_COMPLETED' }]);
+  });
+
+  it('a failed evidence lookup stops the calculation (never treated as "no evidence")', async () => {
+    db.rows.attendance = [OPEN];
+    db.failTables = ['attendance_breaks'];
+    const r = await fetchDays();
+    expect(r.error?.message).toMatch(/Breaks \(missing clock-out check\) could not be loaded/);
+  });
+
+  it('without the review (deduction off, or the correction workflow handles it) no evidence is loaded', async () => {
+    db.rows.attendance = [OPEN];
+    await payrollDataService._fetchPayrollDays('e1', '2026-10-06', '2026-10-10', APP, '2026-11-02', {});
+    expect(db.calls.attendance_breaks).toBeUndefined();
   });
 });

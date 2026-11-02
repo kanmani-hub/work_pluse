@@ -10,6 +10,7 @@ import { exportService } from '../../services/export/exportService';
 import { payrollService } from '../../services/payroll/payrollService';
 import { unresolvedReviewItems, parsePayrollSnapshot, appliedDeductions, monthWorkflowStatus } from '../../services/payroll/payrollRules';
 import { NON_RESOLVABLE_REVIEW_TYPES } from '../../services/payroll/attendanceClassification';
+import { SYSTEM_CAUSE_LABEL } from '../../services/attendance/missingClockOutRules';
 import { buildDailyMetrics } from '../../services/payroll/dailyMetricDetails';
 import type { MetricKey } from '../../services/payroll/dailyMetricDetails';
 import DailyMetricModal from '../../components/payroll/DailyMetricModal';
@@ -1109,6 +1110,16 @@ const AdminPayroll: React.FC = () => {
                     <div><div style={{ color: 'var(--danger)' }}>Daily Rate</div><div style={{ fontWeight: 600 }}>₹{workingDays > 0 ? Math.round(Number(detailDrawer.gross_salary) / workingDays).toLocaleString('en-IN') : '-'}</div></div>
                     <div><div style={{ color: 'var(--danger)' }}>Total LOP</div><div style={{ fontWeight: 700, color: 'var(--danger)' }}>₹{Number(detailDrawer.lop_deduction).toLocaleString('en-IN')}</div></div>
                   </div>
+                </div>
+              )}
+
+              {/* Missing clock-outs the system prevented: never chargeable (evidence per incident) */}
+              {Array.isArray((att as any).systemCausedMissingClockOuts) && (att as any).systemCausedMissingClockOuts.length > 0 && (
+                <div role="note" style={{ padding: '0.75rem 1rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-color)', fontSize: '0.8125rem' }}>
+                  <div style={{ fontWeight: 600, marginBottom: '0.25rem' }}>Missing clock-outs not chargeable — the system prevented the clock-out ({(att as any).systemCausedMissingClockOuts.length})</div>
+                  {(att as any).systemCausedMissingClockOuts.map((d: any) => (
+                    <div key={d.date}><strong>{d.date}</strong> — {SYSTEM_CAUSE_LABEL[d.cause as keyof typeof SYSTEM_CAUSE_LABEL] || d.cause}</div>
+                  ))}
                 </div>
               )}
 

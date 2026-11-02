@@ -30,6 +30,9 @@
  *    caller asks for it (`missingClockOutReview`: deduction enabled and the database correction
  *    workflow not set up) it is flagged MISSING_CLOCK_OUT: APPLY = the fixed missing clock-out
  *    deduction (Settings → Payroll) for that day, WAIVE = no deduction.
+ *  - (2026-11-02) A past open day the system prevented from being clocked out (the caller attaches
+ *    `mco_system_cause`, see missingClockOutRules.systemCausedMissingClockOut) is a worked day with NO flag
+ *    and no deduction; it is listed as not chargeable.
  */
 
 export type DayKind =
@@ -64,6 +67,8 @@ export interface ClassifiedDay {
   resolution?: ReviewDecision | null;
   /** True when the missing clock-out deduction applies to this day (MISSING_CLOCK_OUT resolved APPLY). */
   missingClockOutDeduction?: boolean;
+  /** Missing clock-out the employee could not avoid (system-caused): never chargeable, no flag. */
+  missingClockOutSystemCause?: string | null;
 }
 
 export type ReviewType = 'HALF_DAY_LEAVE_UNCOVERED' | 'SHORT_DAY' | 'PENDING_LEAVE' | 'MISSING_CLOCK_OUT';
@@ -176,6 +181,11 @@ export function classifyPayrollDays(input: ClassificationInput): ClassifiedDay[]
       // Past day still open (no clock-out): worked, but the hours are not verified
       const openPast = !row?.clock_out_at && date < input.today && status !== 'COMPLETED'
         && !(row?.shift_template?.crosses_midnight && date === addDays(input.today, -1));
+      // System-caused (evidence attached by the caller as row.mco_system_cause): worked day, nothing to decide
+      if (!half && openPast && input.missingClockOutReview && row?.mco_system_cause) {
+        push({ ...base, kind: 'PRESENT', earlyLogoutMinutes: early, missingClockOutSystemCause: String(row.mco_system_cause) });
+        continue;
+      }
       if (!half && openPast && input.missingClockOutReview) {
         const decision = decisionFor(date, 'MISSING_CLOCK_OUT');
         push({ ...base, kind: 'PRESENT', earlyLogoutMinutes: early, missingClockOutDeduction: decision === 'APPLY',
@@ -243,6 +253,8 @@ export interface DaySummary {
   earlyLogoutMinutes: number;
   /** Days whose missing clock-out deduction an Admin applied. */
   missingClockOutDeductionDays: number;
+  /** Missing clock-outs that are not chargeable because the system prevented the clock-out. */
+  systemCausedMissingClockOuts: { date: string; cause: string }[];
   /** Unresolved flags only (these block approval). */
   reviewItems: { date: string; type: ReviewType; reason: string }[];
   /** Flags an Admin has resolved, and how. */
@@ -270,6 +282,7 @@ export function summarizeDays(days: ClassifiedDay[]): DaySummary {
     earlyLogoutDays: days.filter(d => d.earlyLogoutMinutes > 0).length,
     earlyLogoutMinutes: sum(d => d.earlyLogoutMinutes),
     missingClockOutDeductionDays: days.filter(d => d.missingClockOutDeduction).length,
+    systemCausedMissingClockOuts: days.filter(d => d.missingClockOutSystemCause).map(d => ({ date: d.date, cause: String(d.missingClockOutSystemCause) })),
     reviewItems: days.filter(d => d.review).map(d => ({ date: d.date, type: d.reviewType as ReviewType, reason: d.review as string })),
     resolvedReviews: days.filter(d => d.reviewType && d.resolution).map(d => ({ date: d.date, type: d.reviewType as ReviewType, decision: d.resolution as ReviewDecision })),
   };

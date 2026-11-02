@@ -351,3 +351,62 @@ export function staleMissingClockOutReason(
     ? `A missing clock-out correction for this period was approved after the payroll was calculated (${changed.length}). Recalculate the payroll, then approve.`
     : null;
 }
+
+// ------------------------------------------------------------------ system-caused missing clock-out (2026-11-02)
+
+/**
+ * A missing clock-out is NOT chargeable (no ₹ deduction may be offered or recorded) when incident-level
+ * evidence shows the employee could not complete the clock-out. Same rule as the database function
+ * mco_system_cause() (docs/proposals/PROPOSED_missing_clock_out_workflow.sql, section 12):
+ *  - CLOCK_OUT_ATTEMPT_NOT_COMPLETED: a clock-out attempt was recorded for this session (the app stores a
+ *    CLOCK_OUT location check just before every clock-out request) but no clock-out was saved;
+ *  - CLOCK_OUT_BLOCKED_DURING_AUTOMATIC_BREAK: the day ended inside an automatic (GPS / tracking) break while
+ *    clocking out during an automatic break was not possible (a recorded system incident window, or the
+ *    database function that closes the break at clock-out is missing).
+ * Employee codes and dates are never part of the rule.
+ */
+export type SystemCause = 'CLOCK_OUT_ATTEMPT_NOT_COMPLETED' | 'CLOCK_OUT_BLOCKED_DURING_AUTOMATIC_BREAK';
+export const SYSTEM_CAUSE_LABEL: Record<SystemCause, string> = {
+  CLOCK_OUT_ATTEMPT_NOT_COMPLETED: 'a clock-out attempt was recorded but did not complete',
+  CLOCK_OUT_BLOCKED_DURING_AUTOMATIC_BREAK: 'clock-out was blocked by the system during an automatic break',
+};
+const AUTOMATIC_BREAK_TYPES = ['AUTO_GPS', 'AUTO_TRACKING'];
+/** A break the server closed at the shift end / clock-out (it was still open when the day ended). */
+const SYSTEM_CLOSED_REASONS = ['SHIFT_END', 'CLOCK_OUT'];
+
+export function systemCausedMissingClockOut(input: {
+  attendance: { clock_in_at: string | null; clock_out_at: string | null } | null | undefined;
+  breaks?: { break_type?: string | null; ended_at?: string | null; ended_reason?: string | null }[] | null;
+  /** Times of CLOCK_OUT attempts (location_verification_events, verification_type CLOCK_OUT) of this employee */
+  clockOutAttempts?: (string | null | undefined)[] | null;
+  /** The employee's next clock-in after this one (the session ends there at the latest) */
+  nextClockInAt?: string | null;
+  /** True when clocking out during an automatic break was not possible on this day */
+  autoBreakClockOutUnavailable?: boolean;
+}): SystemCause | null {
+  const a = input.attendance;
+  if (!a || !a.clock_in_at || a.clock_out_at) return null;
+  const inMs = validMs(a.clock_in_at);
+  if (!Number.isFinite(inMs)) return null;
+  const nextMs = validMs(input.nextClockInAt ?? null);
+  const endMs = Math.min(inMs + 24 * HOUR, Number.isFinite(nextMs) ? nextMs : Infinity);
+  if ((input.clockOutAttempts || []).some(t => { const ms = validMs(t); return Number.isFinite(ms) && ms >= inMs && ms < endMs; })) {
+    return 'CLOCK_OUT_ATTEMPT_NOT_COMPLETED';
+  }
+  if (input.autoBreakClockOutUnavailable && (input.breaks || []).some(b =>
+    AUTOMATIC_BREAK_TYPES.includes(String(b?.break_type || '').toUpperCase())
+    && (!b?.ended_at || SYSTEM_CLOSED_REASONS.includes(String(b?.ended_reason || '').toUpperCase())))) {
+    return 'CLOCK_OUT_BLOCKED_DURING_AUTOMATIC_BREAK';
+  }
+  return null;
+}
+
+/** System incident windows (attendance_system_incidents) that make automatic-break clock-out unavailable. */
+export function autoBreakClockOutUnavailableOn(
+  date: string,
+  incidents: { kind?: string | null; starts_on?: string | null; ends_on?: string | null }[] | null | undefined,
+): boolean {
+  const d = String(date || '').slice(0, 10);
+  return (incidents || []).some(i => String(i?.kind || '') === 'CLOCK_OUT_UNAVAILABLE_DURING_AUTOMATIC_BREAK'
+    && !!i?.starts_on && String(i.starts_on).slice(0, 10) <= d && (!i.ends_on || String(i.ends_on).slice(0, 10) >= d));
+}

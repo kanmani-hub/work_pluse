@@ -12,7 +12,7 @@ import type { ClassifiedDay } from './attendanceClassification';
 import { companyDateStr } from '../../utils/companyDate';
 import { globalSettingsService } from '../settings/globalSettingsService';
 import { resolveAllowedBreakMinutes } from '../attendance/breakRules';
-import { isMissingClockOutSchemaError, type PayrollAdjustment } from '../attendance/missingClockOutRules';
+import { isMissingClockOutSchemaError, systemCausedMissingClockOut, autoBreakClockOutUnavailableOn, type PayrollAdjustment } from '../attendance/missingClockOutRules';
 
 export interface PayrollAttendanceSummary {
   workingDays: number;     // from settings or calculated
@@ -42,6 +42,8 @@ export interface PayrollAttendanceSummary {
   earlyLogoutMinutes?: number;
   /** Days whose missing clock-out deduction an Admin applied (MISSING_CLOCK_OUT flag resolved APPLY). */
   missingClockOutDeductionDays?: number;
+  /** Missing clock-outs the system prevented (not chargeable), with the evidence type. */
+  systemCausedMissingClockOuts?: { date: string; cause: string }[];
   /** Unresolved days an Admin must review before approval; nothing was deducted for the uncertain part. */
   reviewItems?: { date: string; type?: string; reason: string }[];
   /** Flags an Admin has resolved (APPLY / WAIVE). */
@@ -287,6 +289,11 @@ export const payrollDataService = {
       if (pend?.error || !Array.isArray(pend?.data)) return empty(fail('Pending leave', pend?.error || 'no data returned'));
 
       const rows: any[] = att.data;
+      // Missing clock-outs the system prevented are never offered for a deduction (evidence per incident)
+      if (opts.missingClockOutReview) {
+        const evidence = await this._missingClockOutEvidence(employeeId, rows, start, end);
+        if (evidence.error) return empty(evidence.error);
+      }
       const days = classifyPayrollDays({
         periodStart: start,
         periodEnd: end,
@@ -321,6 +328,7 @@ export const payrollDataService = {
           rosterDays: sum.rosterDays,
           earlyLogoutMinutes: sum.earlyLogoutMinutes,
           missingClockOutDeductionDays: sum.missingClockOutDeductionDays,
+          systemCausedMissingClockOuts: sum.systemCausedMissingClockOuts,
           reviewItems: sum.reviewItems,
           resolvedReviews: sum.resolvedReviews,
         },
@@ -330,6 +338,51 @@ export const payrollDataService = {
       };
     } catch (err: any) {
       return empty(fail('Attendance', err));
+    }
+  },
+
+  /**
+   * Attaches `mco_system_cause` to open past attendance rows (see missingClockOutRules.systemCausedMissingClockOut):
+   * clock-out attempts (CLOCK_OUT location checks), the day's breaks, the next clock-in, and whether clocking out
+   * during an automatic break was possible (system incident windows; when that table and the automatic-break
+   * database functions are both missing, it was not possible). A failed lookup stops the calculation.
+   */
+  async _missingClockOutEvidence(employeeId: string, rows: any[], start: string, end: string): Promise<{ error: Error | null }> {
+    const open = rows.filter(r => r?.clock_in_at && !r?.clock_out_at);
+    if (open.length === 0) return { error: null };
+    try {
+      const ids = open.map(r => r.id).filter(Boolean);
+      const until = new Date(Date.parse(`${day10(end)}T00:00:00Z`) + 2 * 86_400_000).toISOString();
+      const [br, attempts, clockIns, inc] = await Promise.all([
+        supabase.from('attendance_breaks').select('*').in('attendance_id', ids) as any,
+        supabase.from('location_verification_events').select('verified_at').eq('employee_id', employeeId)
+          .eq('verification_type', 'CLOCK_OUT').gte('verified_at', `${day10(start)}T00:00:00Z`).lt('verified_at', until) as any,
+        supabase.from('attendance').select('clock_in_at').eq('employee_id', employeeId).gte('attendance_date', day10(start)) as any,
+        (supabase.from('attendance_system_incidents' as any) as any).select('kind, starts_on, ends_on'),
+      ]);
+      if (br?.error || !Array.isArray(br?.data)) return { error: fail('Breaks (missing clock-out check)', br?.error || 'no data returned') };
+      if (attempts?.error || !Array.isArray(attempts?.data)) return { error: fail('Clock-out attempts', attempts?.error || 'no data returned') };
+      if (clockIns?.error || !Array.isArray(clockIns?.data)) return { error: fail('Clock-ins', clockIns?.error || 'no data returned') };
+      const incidentsMissing = !!inc?.error && (isMissingClockOutSchemaError(inc.error) || ['42P01', 'PGRST205'].includes(String(inc.error?.code)));
+      if (inc?.error && !incidentsMissing) return { error: fail('System incidents', inc.error) };
+      // Without the incidents table AND without the automatic-break columns (migration 20261021120000), the
+      // server function that closes an automatic break at clock-out does not exist: clock-out was impossible.
+      const breakRows: any[] = br.data;
+      const autoBreakFunctionMissing = incidentsMissing && breakRows.length > 0 && !breakRows.some(b => Object.prototype.hasOwnProperty.call(b, 'ended_reason'));
+      const breaksByAtt = new Map<string, any[]>();
+      breakRows.forEach(b => breaksByAtt.set(b.attendance_id, [...(breaksByAtt.get(b.attendance_id) || []), b]));
+      const ins = (clockIns.data as any[]).map(r => r.clock_in_at).filter(Boolean).sort();
+      const tries = (attempts.data as any[]).map(r => r.verified_at);
+      for (const r of open) {
+        const next = ins.find(t => Date.parse(t) > Date.parse(r.clock_in_at)) ?? null;
+        r.mco_system_cause = systemCausedMissingClockOut({
+          attendance: r, breaks: breaksByAtt.get(r.id) || [], clockOutAttempts: tries, nextClockInAt: next,
+          autoBreakClockOutUnavailable: autoBreakFunctionMissing || autoBreakClockOutUnavailableOn(day10(r.attendance_date), incidentsMissing ? [] : inc.data),
+        });
+      }
+      return { error: null };
+    } catch (err) {
+      return { error: fail('Missing clock-out evidence', err) };
     }
   },
 

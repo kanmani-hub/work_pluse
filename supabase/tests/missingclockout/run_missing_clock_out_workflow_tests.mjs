@@ -19,6 +19,8 @@ const ROOT = path.resolve(HERE, '../../..');
 const MIG_DIR = path.join(ROOT, 'supabase/migrations');
 const OT_PROPOSAL = path.join(ROOT, 'docs/proposals/PROPOSED_overtime_requests.sql');
 const MCO_PROPOSAL = path.join(ROOT, 'docs/proposals/PROPOSED_missing_clock_out_workflow.sql');
+// 2026-11-02: applied on top (system-caused days, Admin-only ₹ decisions); a ₹ deduction on rejection needs an Admin reviewer
+const PROTECTION = path.join(ROOT, 'docs/proposals/PROPOSED_mco_protection_and_admin_decisions.sql');
 const HARDENING = '20261028090200_auto_clock_out_and_settings_hardening.sql';
 
 async function loadPglite() {
@@ -57,7 +59,7 @@ async function newDb({ proposals = true } = {}) {
     try { await db.exec(migrationSql(f)); } catch (e) { throw new Error(`migration ${f} failed: ${e.message}`); }
   }
   if (proposals) {
-    for (const p of [OT_PROPOSAL, MCO_PROPOSAL]) {
+    for (const p of [OT_PROPOSAL, MCO_PROPOSAL, PROTECTION]) {
       try { await db.exec(read(p)); } catch (e) { throw new Error(`${path.basename(p)} failed: ${e.message}`); }
     }
   }
@@ -247,7 +249,7 @@ console.log('\n== missing clock-out correction: limit, pending, reject / approve
   check('LIM-2 within the limit: accepted; the 3 h beyond it are stored as excess for the admin (not dropped)', !r.error && Number(row1.c) === 4 && Number(row1.e) === 1 && Number(row1.x) === 3 && Number(row1.l) === 1 && row1.status === 'PENDING', JSON.stringify({ r, row1 }));
   check('PEND-1 a pending correction has no deduction', (await adjs(db, id(20))).length === 0);
 
-  r = await review(db, 'hr', req1, 'REJECTED', null, null, 'No evidence of work after 18:00');
+  r = await review(db, 'admin', req1, 'REJECTED', null, null, 'No evidence of work after 18:00');
   let a = await adjs(db, id(20));
   check('REJ-1 rejected with the deduction on → exactly one ₹200 deduction, referenced to the case', !r.error && a.length === 1 && a[0].reference === `MCO-DED:${id(20)}` && Number(a[0].amount) === 200 && a[0].status === 'PENDING', JSON.stringify({ r, a }));
   const again = await review(db, 'admin', req1, 'REJECTED', null, null, 'Rejecting again');
@@ -259,7 +261,7 @@ console.log('\n== missing clock-out correction: limit, pending, reject / approve
 
   await patch(db, 'payroll', { enableMissingClockOutDeduction: false });
   r = await submit(db, 'emp', id(21), at(3, '18:30'), 0.5);
-  r = await review(db, 'hr', r.rows[0].id, 'REJECTED', null, null, 'Not verified');
+  r = await review(db, 'admin', r.rows[0].id, 'REJECTED', null, null, 'Not verified');
   check('REJ-4 rejected with the deduction off → no deduction', !r.error && (await adjs(db, id(21))).length === 0, JSON.stringify(r));
   await patch(db, 'payroll', { enableMissingClockOutDeduction: true, missingClockOutDeductionAmount: 200 });
 
@@ -310,7 +312,7 @@ console.log('\n== missing clock-out correction: limit, pending, reject / approve
   for (const [k, d] of [[25, 7], [26, 8]]) await att(db, { id: id(k), daysAgo: d });
   await run(db);
   r = await submit(db, 'emp', id(25), at(7, '18:30'), 0);
-  await review(db, 'hr', r.rows[0].id, 'REJECTED', null, null, 'No evidence');
+  await review(db, 'admin', r.rows[0].id, 'REJECTED', null, null, 'No evidence');
   const empTry = await as(db, 'emp', `UPDATE attendance SET clock_out_at = ${at(7, '18:00')} WHERE id='${id(25)}'`);
   r = await as(db, 'hr', `UPDATE attendance SET clock_out_at = ${at(7, '18:00')}, status = 'COMPLETED' WHERE id='${id(25)}'`);
   a = await adjs(db, id(25));
@@ -319,7 +321,7 @@ console.log('\n== missing clock-out correction: limit, pending, reject / approve
   check('HRC-1 rejected, then HR records the verified clock-out before payroll is paid → the ₹200 deduction is cancelled (row and audit kept); the employee cannot do this',
     !!empTry.error && !r.error && a.length === 1 && a[0].status === 'CANCELLED' && auditC.c === 1, JSON.stringify({ emp: empTry.error, r, a, auditC }));
   r = await submit(db, 'emp', id(26), at(8, '18:30'), 0);
-  await review(db, 'hr', r.rows[0].id, 'REJECTED', null, null, 'No evidence');
+  await review(db, 'admin', r.rows[0].id, 'REJECTED', null, null, 'No evidence');
   const ded26 = await one(db, `SELECT id FROM payroll_adjustments WHERE reference=$1`, [`MCO-DED:${id(26)}`]);
   // already part of an approved / paid payroll (settled)
   await sys(db, `UPDATE payroll_adjustments SET status='SETTLED', settled_payroll_id=$2, settled_year=2026, settled_month=9, settled_at=now() WHERE id=$1`, [ded26.id, pid]);

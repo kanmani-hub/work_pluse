@@ -5,6 +5,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, XCircle, X, History, MinusCircle } from 'lucide-react';
 import { missingClockOutService, type MissingClockOutCase } from '../../services/attendance/missingClockOutService';
+import { useAuth } from '../../context/AuthContext';
+import { normalizeRole } from '../../lib/roles';
 import { companyLocalToIso, isoToCompanyLocal, formatCompanyDateTime, caseStatusLabel, type ClaimEvaluation } from '../../services/attendance/missingClockOutRules';
 import { formatHours, minutesToHours } from '../../services/overtime/overtimeRules';
 import { formatShiftClock } from '../../services/attendance/employeeDashboardRules';
@@ -16,6 +18,9 @@ const shiftText = (s: any) => (s ? `${s.name} (${formatShiftClock(s.start_time)}
 const money = (n: unknown) => `₹${(Number(n) || 0).toLocaleString('en-IN')}`;
 
 const MissingClockOutAdminPanel: React.FC<{ onChanged?: () => void }> = ({ onChanged }) => {
+  // The ₹ deduction is an Admin decision (enforced again by the database: apply_missing_clock_out_deduction)
+  const { role } = useAuth();
+  const isAdmin = normalizeRole(role) === 'ADMIN';
   const [cases, setCases] = useState<MissingClockOutCase[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -172,7 +177,7 @@ const MissingClockOutAdminPanel: React.FC<{ onChanged?: () => void }> = ({ onCha
                         <button className="btn btn-primary" style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }} onClick={() => openApprove(c)}><CheckCircle2 size={14} /> Approve</button>
                         <button className="btn btn-outline" style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem', color: 'var(--danger)' }} onClick={() => openReject(c)}><XCircle size={14} /> Reject</button>
                       </>}
-                      {!r(c) && c.detection.state === 'MISSING_CLOCK_OUT' && !notSetUp && !c.adjustments.some(a => a.kind === 'MISSING_CLOCK_OUT_DEDUCTION') && (
+                      {isAdmin && (!r(c) || r(c)?.status === 'REJECTED') && c.detection.state === 'MISSING_CLOCK_OUT' && !notSetUp && !c.adjustments.some(a => a.kind === 'MISSING_CLOCK_OUT_DEDUCTION') && (
                         <button className="btn btn-outline" style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }} onClick={() => openDeduct(c)}><MinusCircle size={14} /> Apply deduction</button>
                       )}
                       {!notSetUp && <button className="btn btn-outline" style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }} onClick={() => openAudit(c)}><History size={14} /> History</button>}
